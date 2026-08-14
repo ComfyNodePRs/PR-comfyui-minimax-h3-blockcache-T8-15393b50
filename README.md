@@ -1,73 +1,56 @@
-# MiniMax H3 Block Cache (T8)
+# MiniMax H3 Block Cache
 
-面向 ComfyUI 原生 MiniMax H3 的实验性 F1B0 Block Cache 节点。它在每次模型调用中计算 Block 0，并在目标音频与目标视频都足够稳定时复用后续 Block 的 residual，直接跳过 Block 1–49。
+DBJ's opt-in MiniMax H3 accepted-path BlockCache with probe-prefix acceptance and finite-safe FL2VA/Ref2VA scoring.
 
-## 使用
+[![ComfyUI Registry](https://img.shields.io/badge/ComfyUI_Registry-install-blue)](https://registry.comfy.org/nodes/minimax-h3-block-cache)
 
-重启 ComfyUI 后，在 `advanced/model_patches` 中添加 `MiniMax H3 Block Cache (T8)`：
+```bash
+comfy node install minimax-h3-block-cache
+```
+
+## What this release does
+
+`MiniMaxH3BlockCacheT8` recomputes a transformer prefix, measures current target audio/video change, and reuses the remaining transformer result only when the probe passes. Changed non-finite masks or an absence of jointly finite probe values always force a full refresh.
+
+Community defaults:
+
+| Setting | Default |
+| --- | ---: |
+| `residual_diff_threshold` | `0.08` |
+| `start_percent` / `end_percent` | `0.0` / `1.0` |
+| `max_consecutive_hits` | `2` |
+| `probe_blocks` | `1` |
+| `cache_device` | `cpu` |
+| `metric_stride` | `8` |
+
+This is approximate caching. It is explicitly opt-in and can change the output even when every safety check passes.
+
+Validated environment: Linux, ComfyUI 0.32.0, comfy-kitchen 0.2.31, and RX 7900 XTX/gfx1100. Other GPUs and ComfyUI versions are unvalidated.
+
+## Placement and LoRA
 
 ```text
-Load Diffusion Model
-        │
-        ▼
-MiniMax H3 Block Cache (T8)
-        ├────────► Basic Scheduler
-        └────────► Basic Guider
+MiniMaxH3INT8FastLoader
+  → LoraLoaderBypassModelOnly (optional)
+  → ModelAttentionBackend (comfy kitchen attention)
+  → MiniMaxH3FastPatch (optional)
+  → MiniMaxH3BlockCacheT8
+  → MiniMaxH3SigmaShift
+  → scheduler / guider / sampler
 ```
 
-默认参数是保守起点：
+A constant-strength bypass LoRA is compatible: cache probes and refreshes run with that LoRA active. This release does **not** include changing LoRA strength in its cache key. Disable BlockCache when using SigmaSync or any other per-sigma LoRA-strength schedule.
 
-| 参数 | 默认值 | 说明 |
-| --- | ---: | --- |
-| `residual_diff_threshold` | `0.12` | 越高越容易命中，也越可能改变结果 |
-| `start_percent` | `0.08` | 此进度前只完整计算并预热缓存 |
-| `end_percent` | `0.95` | 此进度后关闭缓存 |
-| `max_consecutive_hits` | `2` | 连续命中上限，之后强制刷新 |
-| `cache_device` | `cpu` | CPU 节省显存；GPU 减少传输但占显存 |
-| `metric_stride` | `8` | 音频/视频稳定性指标的抽样步幅 |
+Turbo LoRAs normally use only 4 or 8 denoising steps, so BlockCache should remain disabled unless that exact LoRA, schedule, prompt class, and audio/video output have been validated.
 
-节点只接受 ComfyUI 原生 `MiniMaxH3Model`，并拒绝 EasyCache、LazyCache 或已有的 H3 `double_block` replacement。节点返回克隆后的 MODEL，不修改输入模型。
+## Companion packages
 
-## 实现边界
+- [MiniMax H3 INT8 Fast for AMD ROCm](https://registry.comfy.org/nodes/minimax-h3-int8-fast-rocm)
+- [MiniMax H3 Sol-Attn for AMD ROCm](https://registry.comfy.org/nodes/minimax-h3-sol-attn-rocm)
+- [MiniMax H3 Turbo LoRAs](https://huggingface.co/lightx2v/Minimax-h3-Turbo/tree/main)
 
-- 音频与视频分别计算 Block 0 residual diff，任一超过阈值都执行完整 50 层。
-- 缓存只保存目标音频/视频段，不保存 text、condition 或 reference rows。
-- 命中时在 Block 0 后短路 H3 block 循环，再走原生 H3 final layer 与 unpatchify；当前 ComfyUI 返回原始音频速度，旧版 ComfyUI 保留音频 schedule slope。
-- 完整步保留 ComfyUI 的 dynamic vbar 预取；命中时清理本次尚未消费的预取状态。
-- 所有 tensor 状态限定在一次 sampling 内，正常结束、报错或取消都会清理。
-- 不修改 ComfyUI 核心文件、不修改 Comfy Kitchen `.pyd`、不增加依赖或网络请求。
+## Provenance and license boundary
 
-这是近似缓存，不保证同 seed 无损。不同 prompt、分辨率、帧数、步数、scheduler、attention backend 和量化格式都可能改变命中率与质量。
+This release is derived from [T8mars/comfyui-minimax-h3-blockcache-T8](https://github.com/T8mars/comfyui-minimax-h3-blockcache-T8), pinned at `3cd968f11a0b717683b6abb0477c43fe175cb608`. See [`H3_COMMUNITY_R01.md`](H3_COMMUNITY_R01.md) for frozen release details.
 
-## ComfyUI 新旧版本兼容
-
-ComfyUI 提交 `bdcb886a4` 将 MiniMax H3 切换到 `ModelType.FLOW_AV` / `ModelSamplingAV`，并把 H3 音频输出从 slope-scaled velocity 改为 raw audio velocity。本节点在运行时检测 `ModelSamplingAV`：
-
-- 当前 ComfyUI 在缓存命中后返回 raw audio velocity，并保留 H3 模型外层原生 `audio_scale` / carry transform 的处理边界。
-- 旧版 ComfyUI 通过可选的 `time_shift_slope` 保持原有 slope-scaled velocity 行为。
-
-当前新版已在 ComfyUI `a464ac335` 上完成白名单冷启动、完整启动，以及 FL2VA INT8 H3、512×512、22 帧、1 步真实前向验证；Block Cache 成功挂载执行，日志为 `cached 0/1 model forwards`，CPU cache 约 19.1 MiB。旧版分支已通过模拟旧接口的数值测试，但尚未在独立旧版 ComfyUI checkout 上进行真实模型回归。该测试工作流在采样完成后触发的核心 `SaveLatent` / `NestedTensor.contiguous` 错误与 Block Cache 无关。
-
-## 本机冒烟基准
-
-环境：RTX 4060 Ti 16GB、MiniMax H3 FL2VA INT8 ConvRot、`res_multistep` 20 步、256×160、5 帧、固定 prompt/seed。只统计 tqdm denoise 时间，不含文本编码、模型加载和 VAE decode。
-
-| 配置 | 命中 | denoise | 相对基线 |
-| --- | ---: | ---: | ---: |
-| 无缓存 | 0/20 | 485.8s | 1.00× |
-| CPU cache，默认 stride 8 | 7/20 | 443.8s | 1.09× |
-| CPU cache，stride 9 探针 | 8/20 | 403.2s | 1.20× |
-| GPU cache，默认 stride 8 | 7/20 | 471.6s | 1.03× |
-
-单个命中步约 1–2 秒，完整步约 24–39 秒。该桌面环境存在明显负载波动，且样例远小于正式 H3 视频；这些数据只证明节点存在真实净加速路径，不应外推成固定宣传倍数。stride 9 会改变边界判定，因此不作为默认值。
-
-## 验证
-
-```powershell
-python -m unittest discover -s tests -v
-python -m ruff check .
-```
-
-当前覆盖 14 项测试，包括音视频联合判定、真实跳层、连续命中上限、sampling window、UUID/shape/sigma 失效、target-only 独立存储、执行清理、模型克隆、patch 冲突、H3 音视频输出 shape/dtype，以及当前 raw / 旧版 slope-scaled 两种音频速度终结。
-
-正式性能结论仍需完成官方 124 帧 T2V、FL2VA、Ref2VA 的音画质量矩阵与多次稳定计时。
+The upstream repository does not currently declare a software license. This fork does not add or imply one.
