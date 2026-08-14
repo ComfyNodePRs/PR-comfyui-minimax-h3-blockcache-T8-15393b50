@@ -49,24 +49,41 @@ class NodeTests(unittest.TestCase):
         original = _FakeModelPatcher(_tiny_h3())
 
         patched = node_module.MiniMaxH3BlockCacheNode.execute(
-            original, 0.12, 0.08, 0.95, 2, "cpu", 8, False
+            original, True, 0.12, 0.08, 0.95, 2, 2, "cpu", 8, False
         )[0]
 
         self.assertEqual(original.model_options, {"transformer_options": {}})
         transformer_options = patched.model_options["transformer_options"]
         replacements = transformer_options["patches_replace"]["dit"]
-        self.assertEqual(set(replacements), {("double_block", 0), ("double_block", 3)})
+        self.assertEqual(
+            set(replacements),
+            {("double_block", 0), ("double_block", 1), ("double_block", 3)},
+        )
         wrappers = transformer_options["wrappers"]
         self.assertIn(node_module.WRAPPER_KEY, wrappers[comfy.patcher_extension.WrappersMP.OUTER_SAMPLE])
         self.assertIn(node_module.WRAPPER_KEY, wrappers[comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL])
         self.assertNotIn("prefetch_dynamic_vbars", transformer_options)
+
+    def test_node_is_explicitly_disabled_by_default(self):
+        model = _FakeModelPatcher(_tiny_h3())
+        result = node_module.MiniMaxH3BlockCacheNode.execute(
+            model, False, 0.08, 0.0, 1.0, 2, 1, "cpu", 8, False
+        )[0]
+        self.assertIs(result, model)
 
     def test_node_rejects_existing_block_patch(self):
         model = _FakeModelPatcher(_tiny_h3())
         model.set_model_patch_replace(object(), "dit", "double_block", 2)
 
         with self.assertRaisesRegex(ValueError, "already patched"):
-            node_module.MiniMaxH3BlockCacheNode.execute(model, 0.12, 0.08, 0.95, 2, "cpu", 8, False)
+            node_module.MiniMaxH3BlockCacheNode.execute(model, True, 0.12, 0.08, 0.95, 2, 2, "cpu", 8, False)
+
+    def test_node_rejects_probe_covering_every_block(self):
+        model = _FakeModelPatcher(_tiny_h3())
+        with self.assertRaisesRegex(ValueError, "probe_blocks"):
+            node_module.MiniMaxH3BlockCacheNode.execute(
+                model, True, 0.12, 0.08, 0.95, 2, 4, "cpu", 8, False
+            )
 
     def test_short_circuit_finalizer_preserves_h3_output_shapes(self):
         class _FinalLayer:

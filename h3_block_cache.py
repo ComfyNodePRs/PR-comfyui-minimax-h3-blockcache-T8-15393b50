@@ -15,6 +15,7 @@ class H3BlockCacheConfig:
     start_percent: float
     end_percent: float
     max_consecutive_hits: int
+    probe_blocks: int
     cache_device: str
     metric_stride: int
     verbose: bool = False
@@ -23,6 +24,7 @@ class H3BlockCacheConfig:
 @dataclass
 class _CacheStream:
     metadata: tuple | None = None
+    previous_global_indicator: torch.Tensor | None = None
     previous_audio_indicator: torch.Tensor | None = None
     previous_video_indicator: torch.Tensor | None = None
     audio_tail: torch.Tensor | None = None
@@ -31,6 +33,7 @@ class _CacheStream:
     last_sigma: float | None = None
 
     def clear_tensors(self):
+        self.previous_global_indicator = None
         self.previous_audio_indicator = None
         self.previous_video_indicator = None
         self.audio_tail = None
@@ -43,6 +46,7 @@ class _ForwardState:
     stream: _CacheStream
     audio_range: tuple[int, int]
     video_range: tuple[int, int]
+    global_before: torch.Tensor
     audio_before: torch.Tensor
     video_before: torch.Tensor
     sigma: float | None
@@ -50,6 +54,9 @@ class _ForwardState:
     update_cache: bool = True
     audio_anchor: torch.Tensor | None = None
     video_anchor: torch.Tensor | None = None
+    previous_audio_tail: torch.Tensor | None = None
+    previous_video_tail: torch.Tensor | None = None
+    global_score: float | None = None
 
 
 class H3BlockCacheHit(Exception):
@@ -65,6 +72,7 @@ class H3BlockCache:
     def __init__(self, config: H3BlockCacheConfig, total_blocks: int):
         self.config = config
         self.total_blocks = total_blocks
+        self.probe_block_index = config.probe_blocks - 1
         self.start_sigma = float("inf")
         self.end_sigma = 0.0
         self.streams: dict[tuple, _CacheStream] = {}
@@ -72,6 +80,11 @@ class H3BlockCache:
         self.total_forwards = 0
         self.full_forwards = 0
         self.cache_hits = 0
+        self.tail_verifications = 0
+        self.last_verified_tail_error: float | None = None
+        self.max_verified_tail_error = 0.0
+        self.last_tail_error_ratio: float | None = None
+        self.max_tail_error_ratio = 0.0
 
     def clone(self):
         return H3BlockCache(self.config, self.total_blocks)
@@ -81,10 +94,10 @@ class H3BlockCache:
         self.end_sigma = float(model_sampling.percent_to_sigma(self.config.end_percent))
         return self
 
-    def _sample(self, x: torch.Tensor, bounds: tuple[int, int]) -> torch.Tensor:
-        start, end = bounds
+    def _sample(self, x: torch.Tensor, bounds: tuple[int, int] | None = None) -> torch.Tensor:
         stride = self.config.metric_stride
-        return self._copy_to_cache_device(x[start:end:stride, ::stride].float())
+        rows = x[::stride] if bounds is None else x[bounds[0]:bounds[1]:stride]
+        return self._copy_to_cache_device(rows[:, ::stride].float())
 
     @staticmethod
     def _stream_key(transformer_options: dict) -> tuple:
@@ -144,6 +157,7 @@ class H3BlockCache:
             stream=stream,
             audio_range=audio_range,
             video_range=video_range,
+            global_before=self._sample(x),
             audio_before=self._sample(x, audio_range),
             video_before=self._sample(x, video_range),
             sigma=sigma,
@@ -153,36 +167,50 @@ class H3BlockCache:
 
     @staticmethod
     def _relative_diff(current: torch.Tensor, previous: torch.Tensor) -> torch.Tensor:
+        finite = torch.isfinite(current) & torch.isfinite(previous)
+        nonfinite_changed = (
+            not torch.equal(torch.isnan(current), torch.isnan(previous))
+            or not torch.equal(torch.isposinf(current), torch.isposinf(previous))
+            or not torch.equal(torch.isneginf(current), torch.isneginf(previous))
+        )
+        if nonfinite_changed or not torch.any(finite):
+            return current.new_tensor(float("inf"))
+        current = current[finite]
+        previous = previous[finite]
         denominator = previous.abs().mean().clamp_min(1e-6)
         return (current - previous).abs().mean() / denominator
 
-    def finish_first_block(self, x: torch.Tensor):
+    def finish_probe(self, x: torch.Tensor):
         current = self.current
         if current is None:
-            raise RuntimeError("MiniMax H3 Block Cache first block ran without forward state")
+            raise RuntimeError("MiniMax H3 Block Cache probe ran without forward state")
 
+        global_indicator = self._sample(x) - current.global_before
         audio_indicator = self._sample(x, current.audio_range) - current.audio_before
         video_indicator = self._sample(x, current.video_range) - current.video_before
         stream = current.stream
 
         can_compare = (
-            stream.previous_audio_indicator is not None
+            stream.previous_global_indicator is not None
+            and stream.previous_audio_indicator is not None
             and stream.previous_video_indicator is not None
             and stream.audio_tail is not None
             and stream.video_tail is not None
         )
-        audio_score = video_score = None
+        global_score = audio_score = video_score = None
         if can_compare:
             scores = torch.stack((
+                self._relative_diff(global_indicator, stream.previous_global_indicator),
                 self._relative_diff(audio_indicator, stream.previous_audio_indicator),
                 self._relative_diff(video_indicator, stream.previous_video_indicator),
             )).tolist()
-            audio_score, video_score = float(scores[0]), float(scores[1])
+            global_score, audio_score, video_score = map(float, scores)
 
+        current.global_score = global_score
         current.use_cache = (
             self._eligible(current.sigma)
             and can_compare
-            and max(audio_score, video_score) < self.config.residual_diff_threshold
+            and global_score < self.config.residual_diff_threshold
             and stream.consecutive_hits < self.config.max_consecutive_hits
         )
 
@@ -190,6 +218,9 @@ class H3BlockCache:
             stream.consecutive_hits += 1
             self.cache_hits += 1
         else:
+            current.previous_audio_tail = stream.audio_tail
+            current.previous_video_tail = stream.video_tail
+            stream.previous_global_indicator = global_indicator
             stream.previous_audio_indicator = audio_indicator
             stream.previous_video_indicator = video_indicator
             stream.audio_tail = None
@@ -203,12 +234,13 @@ class H3BlockCache:
                 current.video_anchor = self._copy_to_cache_device(x[video_start:video_end])
 
         if self.config.verbose:
-            if audio_score is None:
+            if global_score is None:
                 logging.info("MiniMax H3 Block Cache - refresh (cache not ready), sigma=%s", current.sigma)
             else:
                 logging.info(
-                    "MiniMax H3 Block Cache - %s, audio_diff=%.5f, video_diff=%.5f, sigma=%s",
+                    "MiniMax H3 Block Cache - %s, global_diff=%.5f, audio_diff=%.5f, video_diff=%.5f, sigma=%s",
                     "hit" if current.use_cache else "refresh",
+                    global_score,
                     audio_score,
                     video_score,
                     current.sigma,
@@ -231,6 +263,10 @@ class H3BlockCache:
         self._add_tail(x, current.video_range, current.stream.video_tail)
         self.current = None
 
+    def _sample_tail(self, tail: torch.Tensor) -> torch.Tensor:
+        stride = self.config.metric_stride
+        return tail[::stride, ::stride].float()
+
     def finish_last_block(self, output: dict):
         current = self.current
         if current is None:
@@ -244,6 +280,37 @@ class H3BlockCache:
             video_tail = self._copy_to_cache_device(x[video_start:video_end])
             audio_tail.sub_(current.audio_anchor)
             video_tail.sub_(current.video_anchor)
+
+            if (
+                self.config.verbose
+                and current.global_score is not None
+                and current.previous_audio_tail is not None
+                and current.previous_video_tail is not None
+            ):
+                audio_error = float(self._relative_diff(
+                    self._sample_tail(audio_tail), self._sample_tail(current.previous_audio_tail)
+                ))
+                video_error = float(self._relative_diff(
+                    self._sample_tail(video_tail), self._sample_tail(current.previous_video_tail)
+                ))
+                tail_error = max(audio_error, video_error)
+                tail_error_ratio = tail_error / max(current.global_score, 1e-6)
+                self.tail_verifications += 1
+                self.last_verified_tail_error = tail_error
+                self.max_verified_tail_error = max(self.max_verified_tail_error, tail_error)
+                self.last_tail_error_ratio = tail_error_ratio
+                self.max_tail_error_ratio = max(self.max_tail_error_ratio, tail_error_ratio)
+                logging.info(
+                    "MiniMax H3 Block Cache - verified refresh, tail_error=%.5f, "
+                    "audio_tail_error=%.5f, video_tail_error=%.5f, "
+                    "probe_to_tail_ratio=%.5f, sigma=%s",
+                    tail_error,
+                    audio_error,
+                    video_error,
+                    tail_error_ratio,
+                    current.sigma,
+                )
+
             current.stream.audio_tail = audio_tail
             current.stream.video_tail = video_tail
         self.current = None
@@ -272,8 +339,10 @@ class H3BlockPatch:
 
         if self.block_index == 0:
             cache.begin_forward(args["img"], args["mod_segments"], args["transformer_options"])
-            output = extra_options["original_block"](args)
-            cache.finish_first_block(output["img"])
+
+        output = extra_options["original_block"](args)
+        if self.block_index == cache.probe_block_index:
+            cache.finish_probe(output["img"])
             if cache.current.use_cache:
                 cache.apply_cached_tail(output["img"])
                 audio_start, audio_end, audio_tag = args["mod_segments"][-2]
@@ -284,9 +353,7 @@ class H3BlockPatch:
                     (audio_start, audio_end, audio_tag // 3),
                     (video_start, video_end, video_tag // 3),
                 )
-            return output
 
-        output = extra_options["original_block"](args)
         if self.block_index == cache.total_blocks - 1:
             cache.finish_last_block(output)
         return output

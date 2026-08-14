@@ -58,11 +58,15 @@ def h3_block_cache_sample_wrapper(executor, *args, **kwargs):
     finally:
         if runtime_cache is not None:
             logging.info(
-                "MiniMax H3 Block Cache - cached %d/%d model forwards, cache %.1f MiB on %s",
+                "MiniMax H3 Block Cache - cached %d/%d model forwards, cache %.1f MiB on %s, "
+                "verified refreshes %d, max tail error %.5f, max probe-to-tail ratio %.5f",
                 runtime_cache.cache_hits,
                 runtime_cache.total_forwards,
                 runtime_cache.cache_bytes() / (1024 * 1024),
                 runtime_cache.config.cache_device,
+                runtime_cache.tail_verifications,
+                runtime_cache.max_verified_tail_error,
+                runtime_cache.max_tail_error_ratio,
             )
             runtime_cache.reset()
         guider.model_options = original_model_options
@@ -134,17 +138,19 @@ class MiniMaxH3BlockCacheNode(io.ComfyNode):
         return io.Schema(
             node_id="MiniMaxH3BlockCacheT8",
             display_name="MiniMax H3 Block Cache (T8)",
-            description="H3-specific F1B0 residual cache. Recomputes the first block and skips later blocks when both audio and video are stable.",
+            description="H3-specific accepted-path cache. Recomputes a configurable block prefix and skips the remaining blocks when the packed-sequence probe residual is stable; audio/video scores remain separately observable.",
             category="advanced/model_patches",
             is_experimental=True,
             inputs=[
                 io.Model.Input("model", tooltip="A native MiniMax H3 diffusion model."),
-                io.Float.Input("residual_diff_threshold", min=0.0, default=0.12, max=1.0, step=0.01, tooltip="Higher values cache more model forwards and may change the result."),
-                io.Float.Input("start_percent", min=0.0, default=0.08, max=1.0, step=0.01, tooltip="Sampling progress before which the cache stays in warmup.", advanced=True),
-                io.Float.Input("end_percent", min=0.0, default=0.95, max=1.0, step=0.01, tooltip="Sampling progress after which the cache is disabled.", advanced=True),
-                io.Int.Input("max_consecutive_hits", min=1, default=2, max=10, step=1, tooltip="Maximum cached forwards before a mandatory refresh.", advanced=True),
+                io.Boolean.Input("enabled", default=False, tooltip="Explicit opt-in; disabled preserves full model forwards."),
+                io.Float.Input("residual_diff_threshold", min=0.0, default=0.08, max=1.0, step=0.01, tooltip="Validated H3 global residual threshold. Higher values cache more model forwards and may change AV quality."),
+                io.Float.Input("start_percent", min=0.0, default=0.0, max=1.0, step=0.01, tooltip="Sampling progress before which the cache stays in warmup.", advanced=True),
+                io.Float.Input("end_percent", min=0.0, default=1.0, max=1.0, step=0.01, tooltip="Sampling progress after which the cache is disabled.", advanced=True),
+                io.Int.Input("max_consecutive_hits", min=1, default=2, max=10, step=1, tooltip="Maximum accepted forwards before a mandatory full refresh.", advanced=True),
+                io.Int.Input("probe_blocks", min=1, default=1, max=16, step=1, tooltip="Prefix blocks recomputed before each accept/reject decision. The validated H3 path uses Block 0 plus the full packed-sequence residual metric."),
                 io.Combo.Input("cache_device", options=["cpu", "gpu"], default="cpu", tooltip="CPU saves VRAM; GPU avoids residual transfers.", advanced=True),
-                io.Int.Input("metric_stride", min=1, default=8, max=32, step=1, tooltip="Stride used for the audio/video stability metric. Lower values use more memory.", advanced=True),
+                io.Int.Input("metric_stride", min=1, default=8, max=32, step=1, tooltip="Stride used for packed/audio/video stability metrics. Lower values use more memory.", advanced=True),
                 io.Boolean.Input("verbose", default=False, tooltip="Log per-forward audio/video cache scores.", advanced=True),
             ],
             outputs=[io.Model.Output(tooltip="The cloned MiniMax H3 model with Block Cache.")],
@@ -154,14 +160,18 @@ class MiniMaxH3BlockCacheNode(io.ComfyNode):
     def execute(
         cls,
         model: io.Model.Type,
+        enabled: bool,
         residual_diff_threshold: float,
         start_percent: float,
         end_percent: float,
         max_consecutive_hits: int,
+        probe_blocks: int,
         cache_device: str,
         metric_stride: int,
         verbose: bool,
     ) -> io.NodeOutput:
+        if not enabled:
+            return io.NodeOutput(model)
         if start_percent >= end_percent:
             raise ValueError("MiniMax H3 Block Cache start_percent must be lower than end_percent")
 
@@ -172,6 +182,8 @@ class MiniMaxH3BlockCacheNode(io.ComfyNode):
         total_blocks = len(diffusion_model.blocks)
         if total_blocks < 2:
             raise ValueError("MiniMax H3 Block Cache requires at least two DiT blocks")
+        if probe_blocks < 1 or probe_blocks >= total_blocks:
+            raise ValueError("MiniMax H3 Block Cache probe_blocks must be between 1 and the number of DiT blocks minus 1")
 
         transformer_options = model.model_options["transformer_options"]
         if "easycache" in transformer_options:
@@ -187,6 +199,7 @@ class MiniMaxH3BlockCacheNode(io.ComfyNode):
             start_percent=start_percent,
             end_percent=end_percent,
             max_consecutive_hits=max_consecutive_hits,
+            probe_blocks=probe_blocks,
             cache_device=cache_device,
             metric_stride=metric_stride,
             verbose=verbose,
@@ -195,8 +208,8 @@ class MiniMaxH3BlockCacheNode(io.ComfyNode):
         transformer_options[CACHE_KEY] = H3BlockCache(config, total_blocks)
         model.model_options["transformer_options"] = transformer_options
 
-        model.set_model_patch_replace(H3BlockPatch(0), "dit", "double_block", 0)
-        model.set_model_patch_replace(H3BlockPatch(total_blocks - 1), "dit", "double_block", total_blocks - 1)
+        for block_index in sorted({0, probe_blocks - 1, total_blocks - 1}):
+            model.set_model_patch_replace(H3BlockPatch(block_index), "dit", "double_block", block_index)
         model.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, WRAPPER_KEY, h3_block_cache_sample_wrapper)
         model.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, WRAPPER_KEY, h3_block_cache_diffusion_wrapper)
         return io.NodeOutput(model)

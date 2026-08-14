@@ -1,0 +1,20 @@
+[project]
+name = "minimax-h3-block-cache"
+version = "1.0.0"
+description = "Validated MiniMax H3 accepted-path BlockCache with finite-safe FL2VA and Ref2VA probe scoring."
+requires-python = ">=3.10"
+dependencies = []
+classifiers = [
+  "Operating System :: POSIX :: Linux",
+  "Environment :: GPU :: AMD ROCm",
+]
+
+[project.urls]
+Repository = "https://github.com/DrBearJew/comfyui-minimax-h3-blockcache-T8"
+Documentation = "https://github.com/DrBearJew/comfyui-minimax-h3-blockcache-T8/blob/h3-community-r01/H3_COMMUNITY_R01.md"
+"Bug Tracker" = "https://github.com/DrBearJew/comfyui-minimax-h3-blockcache-T8/issues"
+
+[tool.comfy]
+PublisherId = "dbj"
+DisplayName = "MiniMax H3 Block Cache"
+requires-comfyui = ">=0.32.0,<0.33.0"
